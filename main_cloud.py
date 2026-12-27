@@ -1,0 +1,720 @@
+import asyncio
+import inspect
+import json
+import logging
+import mimetypes
+import os
+import re
+import secrets
+import time
+from collections import OrderedDict
+from pathlib import Path
+from urllib.parse import quote
+
+import telethon.errors as tg_errors
+from aiohttp import web
+from telethon import TelegramClient
+from telethon.sessions import StringSession
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+try:
+    from aiohttp.client_exceptions import ClientConnectionResetError
+except Exception:
+    ClientConnectionResetError = ConnectionResetError
+
+DISCONNECT_ERRORS = (
+    ConnectionResetError,
+    ClientConnectionResetError,
+    BrokenPipeError,
+    asyncio.CancelledError,
+)
+
+FILE_REF_ERRORS = tuple(e for e in (
+    getattr(tg_errors, "FileReferenceExpiredError", None),
+    getattr(tg_errors, "FileReferenceInvalidError", None),
+) if e is not None)
+
+# ---------------- CONFIG ----------------
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG = {}
+cfg_path = BASE_DIR / "config.json"
+if cfg_path.exists():
+    CONFIG = json.loads(cfg_path.read_text(encoding="utf-8"))
+
+BOT_TOKEN = os.environ.get("BOT_TOKEN") or CONFIG.get("BOT_TOKEN")
+API_ID = int(os.environ.get("API_ID") or CONFIG.get("API_ID"))
+API_HASH = os.environ.get("API_HASH") or CONFIG.get("API_HASH")
+STRING_SESSION = os.environ.get("STRING_SESSION", "").strip()
+
+LISTEN_HOST = "0.0.0.0"
+PORT = int(os.environ.get("PORT", "8765"))
+PUBLIC_HOST = os.environ.get("PUBLIC_HOST", "").strip()
+
+KB = 1024
+MB = 1024 * 1024
+
+SMALL_CHUNK = 256 * KB
+CDN_CHUNK = 512 * KB
+CDN_THRESHOLD = 10 * MB
+
+WORKERS_SMALL = 4
+WORKERS_CDN = 6
+GLOBAL_TG_LIMIT = 10
+CACHE_LIMIT = 48 * MB
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+)
+for noisy in ("httpx", "httpcore", "telegram"):
+    logging.getLogger(noisy).setLevel(logging.WARNING)
+log = logging.getLogger("vlc-bot")
+
+if STRING_SESSION:
+    session_obj = StringSession(STRING_SESSION)
+else:
+    session_obj = str(BASE_DIR / "vlc_user")
+
+client = TelegramClient(
+    session_obj,
+    API_ID,
+    API_HASH,
+    use_ipv6=False,
+    connection_retries=5,
+    request_retries=5,
+    retry_delay=1,
+    timeout=30,
+    auto_reconnect=True,
+)
+
+streams = {}
+bot_entity = None
+
+chunk_cache = OrderedDict()
+cache_bytes = 0
+
+TG_SEM = None
+REFRESH_LOCK = None
+
+
+def public_base_url():
+    render_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
+    if render_url:
+        return render_url.rstrip("/")
+    if PUBLIC_HOST:
+        h = PUBLIC_HOST.rstrip("/")
+        if not h.startswith("http://") and not h.startswith("https://"):
+            h = "https://" + h
+        return h
+    return f"http://127.0.0.1:{PORT}"
+
+
+# ---------------- CACHE HELPERS ----------------
+def cache_get(key, idx):
+    k = (key, idx)
+    data = chunk_cache.get(k)
+    if data is not None:
+        chunk_cache.move_to_end(k)
+    return data
+
+
+def cache_put(key, idx, data):
+    global cache_bytes
+    if not data:
+        return
+    k = (key, idx)
+    old = chunk_cache.get(k)
+    if old is not None:
+        if len(data) > len(old):
+            chunk_cache[k] = data
+            cache_bytes += len(data) - len(old)
+            chunk_cache.move_to_end(k)
+        return
+    chunk_cache[k] = data
+    cache_bytes += len(data)
+    while cache_bytes > CACHE_LIMIT and chunk_cache:
+        _, evicted = chunk_cache.popitem(last=False)
+        cache_bytes -= len(evicted)
+
+
+# ---------------- FILE HELPERS ----------------
+def sanitize_filename(name, fallback="media.bin"):
+    if not name:
+        return fallback
+    name = name.replace("\\", "_").replace("/", "_").strip()
+    name = re.sub(r"[^A-Za-z0-9._ -]", "_", name)
+    return name[:150] or fallback
+
+
+def guess_ext(mime):
+    if not mime:
+        return ".bin"
+    if "matroska" in mime:
+        return ".mkv"
+    if "mp4" in mime:
+        return ".mp4"
+    if "webm" in mime:
+        return ".webm"
+    if "mpeg" in mime and "audio" in mime:
+        return ".mp3"
+    if "pdf" in mime:
+        return ".pdf"
+    return mimetypes.guess_extension(mime) or ".bin"
+
+
+def msg_file_info(m):
+    if not m or not getattr(m, "media", None):
+        return None
+
+    doc = getattr(m, "document", None)
+    f = getattr(m, "file", None)
+
+    size = None
+    if doc is not None and getattr(doc, "size", None):
+        size = doc.size
+    elif f is not None and getattr(f, "size", None):
+        size = f.size
+
+    name = getattr(f, "name", None) if f else None
+    mime = getattr(f, "mime_type", None) if f else None
+
+    if doc is not None:
+        if not mime:
+            mime = getattr(doc, "mime_type", None)
+        if not name:
+            for attr in getattr(doc, "attributes", []) or []:
+                fn = getattr(attr, "file_name", None)
+                if fn:
+                    name = fn
+                    break
+
+    if not size:
+        return None
+    return m.media, size, name, mime
+
+
+def make_iter_download(media_obj, offset, stride, request_size, file_size):
+    params = inspect.signature(client.iter_download).parameters
+    kwargs = {
+        "offset": offset,
+        "stride": stride,
+        "request_size": request_size,
+        "file_size": file_size,
+    }
+    if "chunk_size" in params:
+        kwargs["chunk_size"] = request_size
+    return client.iter_download(media_obj, **kwargs)
+
+
+# ---------------- TELEGRAM LOOKUP ----------------
+async def find_telethon_message(ptb_msg):
+    mid = ptb_msg.message_id
+    media = ptb_msg.document or ptb_msg.video or ptb_msg.audio
+    expected_size = getattr(media, "file_size", None) if media else None
+
+    for attempt in range(3):
+        try:
+            m = await client.get_messages(bot_entity, ids=mid)
+            if m and msg_file_info(m):
+                log.info("Found media by exact msg_id=%s", mid)
+                return m
+        except Exception as e:
+            log.warning("Exact lookup %s failed: %s", attempt + 1, e)
+        await asyncio.sleep(0.3)
+
+    log.info("Scanning recent bot messages for media...")
+    candidates = []
+    async for m in client.iter_messages(bot_entity, limit=20):
+        info = msg_file_info(m)
+        if not info:
+            continue
+        _, size, _, _ = info
+        if expected_size and size == expected_size:
+            log.info("Matched by size msg_id=%s size=%s", m.id, size)
+            return m
+        candidates.append(m)
+
+    if candidates:
+        log.info("Using newest media msg_id=%s", candidates[0].id)
+        return candidates[0]
+    return None
+
+
+# ---------------- BOT HANDLERS ----------------
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text(
+        "Forward or send a video, audio file, or document here.\n"
+        "I will create a VLC stream link for it."
+    )
+
+
+async def receive_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    if not msg or not (msg.document or msg.video or msg.audio):
+        return
+
+    try:
+        log.info("Bot received media message_id=%s", msg.message_id)
+        original = await find_telethon_message(msg)
+        info = msg_file_info(original)
+
+        if not info:
+            raise RuntimeError(
+                "User account could not access this media. "
+                "If the source channel has 'Restrict Saving Content', Telegram blocks it."
+            )
+
+        media_obj, size, name, mime = info
+        mime = mime or mimetypes.guess_type(name or "")[0] or "application/octet-stream"
+        fallback = f"media_{original.id}{guess_ext(mime)}"
+        filename = sanitize_filename(name, fallback=fallback)
+
+        chunk = CDN_CHUNK if size >= CDN_THRESHOLD else SMALL_CHUNK
+        key = secrets.token_urlsafe(16)
+
+        streams[key] = {
+            "media": media_obj,
+            "size": size,
+            "filename": filename,
+            "mime": mime,
+            "chunk": chunk,
+            "msg_id": original.id,
+        }
+
+        qname = quote(filename, safe="")
+        base = public_base_url()
+        direct_url = f"{base}/stream/{key}/{qname}"
+        play_url = f"{base}/play/{key}"
+
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("▶ Open in VLC", url=play_url)]
+        ])
+
+        warn = ""
+        if size > 2 * 1024 * MB:
+            warn = (
+                "\n⚠️ File is over 2 GB. Requires Telegram Premium / updated Telethon "
+                "for access past 2 GB."
+            )
+
+        await msg.reply_text(
+            f"✅ Media ready\n"
+            f"📄 {filename}\n"
+            f"📦 {size / MB:.2f} MB\n\n"
+            f"Copy into VLC → Network Stream:\n{direct_url}{warn}",
+            reply_markup=keyboard,
+        )
+        log.info("Stream ready key=%s file=%s size=%s chunk=%s", key, filename, size, chunk)
+
+    except Exception as e:
+        log.exception("FILE RETRIEVAL ERROR")
+        await msg.reply_text(f"❌ Error: {type(e).__name__}: {e}")
+
+
+# ---------------- HTTP STREAMING ----------------
+def parse_range(range_header, size):
+    if not range_header:
+        return 0, size - 1, 200
+
+    m = re.match(r"bytes=(\d*)-(\d*)", range_header.strip())
+    if not m:
+        raise web.HTTPRequestRangeNotSatisfiable(
+            headers={"Content-Range": f"bytes */{size}"}
+        )
+
+    first, last = m.groups()
+    if first == "" and last == "":
+        raise web.HTTPRequestRangeNotSatisfiable(
+            headers={"Content-Range": f"bytes */{size}"}
+        )
+
+    if first == "":
+        suffix = int(last)
+        if suffix <= 0:
+            raise web.HTTPRequestRangeNotSatisfiable(
+                headers={"Content-Range": f"bytes */{size}"}
+            )
+        start = max(0, size - suffix)
+        end = size - 1
+    else:
+        start = int(first)
+        end = min(int(last), size - 1) if last else size - 1
+
+    if start >= size or start > end:
+        raise web.HTTPRequestRangeNotSatisfiable(
+            headers={"Content-Range": f"bytes */{size}"}
+        )
+    return start, end, 206
+
+
+async def stream_file(request: web.Request):
+    key = request.match_info["key"]
+    item = streams.get(key)
+    if not item:
+        raise web.HTTPNotFound(text="Stream not found or expired.")
+
+    size = item["size"]
+    mime = item["mime"]
+    filename = item["filename"]
+    chunk = item["chunk"]
+
+    start, end, status = parse_range(request.headers.get("Range"), size)
+    content_length = end - start + 1
+
+    headers = {
+        "Content-Type": mime,
+        "Content-Length": str(content_length),
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": f'inline; filename="{filename}"',
+        "Cache-Control": "no-store",
+    }
+    if status == 206:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+
+    if request.method == "HEAD":
+        return web.Response(status=status, headers=headers)
+
+    response = web.StreamResponse(status=status, headers=headers)
+    try:
+        await response.prepare(request)
+    except DISCONNECT_ERRORS:
+        log.info("Player disconnected before headers key=%s", key)
+        return response
+
+    started = time.monotonic()
+    remaining = content_length
+    sent = 0
+
+    base_idx = start // chunk
+    skip_left = start - base_idx * chunk
+    end_idx = end // chunk
+
+    async def write_data(data):
+        nonlocal remaining, skip_left, sent
+        if not data:
+            return False
+        if skip_left:
+            if len(data) <= skip_left:
+                skip_left -= len(data)
+                return False
+            data = data[skip_left:]
+            skip_left = 0
+        if len(data) > remaining:
+            data = data[:remaining]
+        if data:
+            await response.write(data)
+            remaining -= len(data)
+            sent += len(data)
+        return remaining <= 0
+
+    cached_prefix = 0
+    while (
+        base_idx + cached_prefix <= end_idx
+        and cache_get(key, base_idx + cached_prefix) is not None
+    ):
+        cached_prefix += 1
+
+    if cached_prefix > 0:
+        try:
+            for abs_idx in range(base_idx, base_idx + cached_prefix):
+                data = cache_get(key, abs_idx) or b""
+                if await write_data(data):
+                    break
+        except DISCONNECT_ERRORS:
+            log.info("Player disconnected (cache prefix) key=%s", key)
+            return response
+
+        if remaining <= 0:
+            try:
+                await response.write_eof()
+            except DISCONNECT_ERRORS:
+                pass
+            elapsed = time.monotonic() - started
+            speed = (sent / MB) / elapsed if elapsed > 0 else 0
+            log.info(
+                "Served fully from cache key=%s range=%s-%s in %.2fs (%.2f MB/s)",
+                key, start, end, elapsed, speed,
+            )
+            return response
+
+    start_chunk_idx = base_idx + cached_prefix
+    total_chunks = end_idx - start_chunk_idx + 1
+
+    if total_chunks <= 0:
+        try:
+            await response.write_eof()
+        except DISCONNECT_ERRORS:
+            pass
+        return response
+
+    if total_chunks <= 2:
+        workers = 1
+    else:
+        workers = WORKERS_CDN if chunk == CDN_CHUNK else WORKERS_SMALL
+        workers = max(1, min(workers, total_chunks))
+
+    rounded_size = ((size + chunk - 1) // chunk) * chunk
+
+    log.info(
+        "Stream start key=%s range=%s-%s size=%s start_chunk=%s chunks=%s "
+        "chunk=%s workers=%s cached_prefix=%s",
+        key, start, end, size, start_chunk_idx, total_chunks,
+        chunk, workers, cached_prefix,
+    )
+
+    queues = [asyncio.Queue(maxsize=1) for _ in range(workers)]
+
+    async def worker(k):
+        idx = k
+        gen = None
+
+        def open_gen(off):
+            nonlocal gen
+            if gen is not None:
+                asyncio.create_task(gen.aclose())
+            gen = make_iter_download(
+                item["media"],
+                off,
+                workers * chunk,
+                chunk,
+                rounded_size,
+            )
+
+        open_gen((start_chunk_idx + idx) * chunk)
+
+        try:
+            while idx < total_chunks:
+                data = None
+                err = None
+
+                for attempt in range(3):
+                    try:
+                        await TG_SEM.acquire()
+                        try:
+                            data = await gen.__anext__()
+                        finally:
+                            TG_SEM.release()
+                        break
+                    except StopAsyncIteration:
+                        data = b""
+                        break
+                    except FILE_REF_ERRORS:
+                        log.warning(
+                            "File reference expired key=%s idx=%s — refreshing",
+                            key, idx,
+                        )
+                        async with REFRESH_LOCK:
+                            m_new = await client.get_messages(
+                                bot_entity, ids=item["msg_id"]
+                            )
+                            info_new = msg_file_info(m_new)
+                            if info_new:
+                                item["media"] = info_new[0]
+                        open_gen((start_chunk_idx + idx) * chunk)
+                        await asyncio.sleep(0.5)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        if attempt < 2:
+                            log.warning(
+                                "Chunk fetch retry key=%s idx=%s attempt=%s: %s",
+                                key, idx, attempt + 1, e,
+                            )
+                            await asyncio.sleep(0.5)
+                            open_gen((start_chunk_idx + idx) * chunk)
+                        else:
+                            err = e
+                            break
+
+                if err is not None:
+                    await queues[k].put((idx, None, err))
+                    return
+
+                abs_idx = start_chunk_idx + idx
+                if data:
+                    cache_put(key, abs_idx, data)
+
+                await queues[k].put((idx, data, None))
+                idx += workers
+
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if gen is not None:
+                try:
+                    await gen.aclose()
+                except Exception:
+                    pass
+
+    tasks = [asyncio.create_task(worker(k)) for k in range(workers)]
+
+    try:
+        for i in range(total_chunks):
+            k = i % workers
+            _, data, err = await queues[k].get()
+            if err is not None:
+                log.error(
+                    "STREAM ERROR key=%s chunk=%s abs_chunk=%s: %s: %s",
+                    key, i, start_chunk_idx + i, type(err).__name__, err,
+                )
+                break
+            if await write_data(data or b""):
+                break
+
+        if remaining <= 0:
+            await response.write_eof()
+
+        elapsed = time.monotonic() - started
+        speed = (sent / MB) / elapsed if elapsed > 0 else 0
+        log.info(
+            "Stream done key=%s sent=%.2fMB/%.2fMB in %.2fs (%.2f MB/s)",
+            key, sent / MB, content_length / MB, elapsed, speed,
+        )
+        if remaining > 0:
+            log.warning("Stream ended early key=%s missing=%s bytes", key, remaining)
+
+    except DISCONNECT_ERRORS:
+        log.info("Player disconnected key=%s", key)
+    except Exception:
+        log.exception("STREAM ERROR key=%s", key)
+    finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    return response
+
+
+async def play_page(request: web.Request):
+    key = request.match_info["key"]
+    item = streams.get(key)
+    if not item:
+        raise web.HTTPNotFound(text="Stream not found or expired.")
+
+    base = public_base_url()
+    host = base.split("://", 1)[1].rstrip("/")
+    filename = item["filename"]
+    qname = quote(filename, safe="")
+    mime = item["mime"]
+
+    direct = f"{base}/stream/{key}/{qname}"
+    intent_type = "video/*" if mime.startswith("video") else (
+        "audio/*" if mime.startswith("audio") else "*/*"
+    )
+    intent = (
+        f"intent://{host}/stream/{key}/{qname}"
+        f"#Intent;scheme=http;package=org.videolan.vlc;type={intent_type};end"
+    )
+    vlc_link = f"vlc://http://{host}/stream/{key}/{qname}"
+
+    html = f"""<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{filename}</title>
+<style>
+body {{ font-family: sans-serif; padding: 20px; background: #111; color: #eee; }}
+a.btn {{ display: block; padding: 14px; margin: 10px 0; text-align: center;
+         background: #2b6cb0; color: #fff; text-decoration: none; border-radius: 8px; font-weight: bold; }}
+button.copy {{ width: 100%; padding: 12px; margin: 8px 0; background: #2f855a; color: #fff;
+               border: none; border-radius: 8px; font-weight: bold; }}
+code {{ display: block; padding: 10px; background: #222; word-break: break-all; border-radius: 6px; }}
+</style>
+</head>
+<body>
+<h2>▶ {filename}</h2>
+<p>Size: {item['size'] / MB:.2f} MB</p>
+<a class="btn" href="{direct}">Open Stream URL</a>
+<button class="copy" onclick="navigator.clipboard.writeText('{direct}')">Copy Stream URL</button>
+<p>Paste into VLC → Network Stream:</p>
+<code>{direct}</code>
+</body>
+</html>"""
+    return web.Response(text=html, content_type="text/html")
+
+
+async def health(request: web.Request):
+    return web.Response(text="ok")
+
+
+async def start_server():
+    app = web.Application()
+    app.router.add_get("/health", health)
+    app.router.add_get("/stream/{key}", stream_file)
+    app.router.add_get("/stream/{key}/{filename}", stream_file)
+    app.router.add_get("/play/{key}", play_page)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, LISTEN_HOST, PORT)
+    await site.start()
+    log.info("Streaming server listening on %s:%s", LISTEN_HOST, PORT)
+    return runner
+
+
+# ---------------- MAIN ----------------
+async def main():
+    global bot_entity, TG_SEM, REFRESH_LOCK
+
+    TG_SEM = asyncio.Semaphore(GLOBAL_TG_LIMIT)
+    REFRESH_LOCK = asyncio.Lock()
+
+    log.info("Connecting Telegram user account...")
+    await client.start()
+    log.info("User account connected.")
+
+    application = Application.builder().token(BOT_TOKEN).build()
+    bot_info = await application.bot.get_me()
+
+    try:
+        bot_entity = await client.get_entity(bot_info.id)
+    except Exception:
+        bot_entity = await client.get_entity(bot_info.username)
+
+    log.info(
+        "Bot entity resolved: id=%s username=%s",
+        bot_entity.id,
+        getattr(bot_entity, "username", None),
+    )
+
+    application.add_handler(CommandHandler("start", start_cmd))
+    application.add_handler(CommandHandler("help", start_cmd))
+    application.add_handler(
+        MessageHandler(
+            filters.Document.ALL | filters.VIDEO | filters.AUDIO,
+            receive_file,
+        )
+    )
+
+    await application.initialize()
+    await application.start()
+    await application.updater.start_polling()
+    runner = await start_server()
+
+    log.info("BOT READY. Forward a video to the bot.")
+
+    try:
+        await asyncio.Event().wait()
+    finally:
+        log.info("Shutting down...")
+        await application.updater.stop()
+        await application.stop()
+        await application.shutdown()
+        await runner.cleanup()
+        await client.disconnect()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("Bot stopped.")
