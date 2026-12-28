@@ -600,6 +600,8 @@ async def play_page(request: web.Request):
         raise web.HTTPNotFound(text="Stream not found or expired.")
 
     base = public_base_url()
+    is_https = base.startswith("https://")
+    scheme = "https" if is_https else "http"
     host = base.split("://", 1)[1].rstrip("/")
     filename = item["filename"]
     qname = quote(filename, safe="")
@@ -609,33 +611,49 @@ async def play_page(request: web.Request):
     intent_type = "video/*" if mime.startswith("video") else (
         "audio/*" if mime.startswith("audio") else "*/*"
     )
+
+    # Android intent launches VLC directly
     intent = (
         f"intent://{host}/stream/{key}/{qname}"
-        f"#Intent;scheme=http;package=org.videolan.vlc;type={intent_type};end"
+        f"#Intent;scheme={scheme};package=org.videolan.vlc;"
+        f"type={intent_type};S.title={filename};end"
     )
-    vlc_link = f"vlc://http://{host}/stream/{key}/{qname}"
+    # Alternative vlc:// scheme
+    vlc_link = f"vlc://{direct}"
 
     html = f"""<!doctype html>
 <html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{filename}</title>
+<title>▶ {filename}</title>
 <style>
-body {{ font-family: sans-serif; padding: 20px; background: #111; color: #eee; }}
-a.btn {{ display: block; padding: 14px; margin: 10px 0; text-align: center;
-         background: #2b6cb0; color: #fff; text-decoration: none; border-radius: 8px; font-weight: bold; }}
-button.copy {{ width: 100%; padding: 12px; margin: 8px 0; background: #2f855a; color: #fff;
-               border: none; border-radius: 8px; font-weight: bold; }}
-code {{ display: block; padding: 10px; background: #222; word-break: break-all; border-radius: 6px; }}
+body {{ font-family: sans-serif; padding: 20px; background: #111; color: #eee; text-align: center; }}
+h2 {{ font-size: 18px; word-break: break-word; }}
+a.btn {{ display: block; padding: 16px; margin: 12px 0; text-align: center;
+         background: #ff6600; color: #fff; text-decoration: none; border-radius: 10px;
+         font-weight: bold; font-size: 17px; }}
+a.alt {{ background: #2b6cb0; }}
+button.copy {{ width: 100%; padding: 12px; margin: 8px 0; background: #2f855a;
+               color: #fff; border: none; border-radius: 8px; font-weight: bold; }}
+code {{ display: block; padding: 10px; background: #222; word-break: break-all;
+        border-radius: 6px; font-size: 12px; text-align: left; }}
 </style>
+<script>
+function launchVlc() {{
+  window.location.href = "{intent}";
+}}
+window.addEventListener("load", () => {{
+  setTimeout(launchVlc, 300);
+}});
+</script>
 </head>
 <body>
 <h2>▶ {filename}</h2>
-<p>Size: {item['size'] / MB:.2f} MB</p>
-<a class="btn" href="{direct}">Open Stream URL</a>
+<p>{item['size'] / MB:.2f} MB</p>
+<a class="btn" href="{intent}">▶ Open in VLC App</a>
+<a class="btn alt" href="{vlc_link}">▶ Try vlc:// Link</a>
 <button class="copy" onclick="navigator.clipboard.writeText('{direct}')">Copy Stream URL</button>
-<p>Paste into VLC → Network Stream:</p>
 <code>{direct}</code>
 </body>
 </html>"""
