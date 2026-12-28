@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import io
 import json
 import logging
 import mimetypes
@@ -313,6 +314,16 @@ async def receive_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         log.info("Stream ready key=%s file=%s size=%s chunk=%s", key, filename, size, chunk)
 
+        try:
+            m3u_bytes = f"#EXTM3U\n#EXTINF:-1,{filename}\n{direct_url}\n".encode("utf-8")
+            await msg.reply_document(
+                document=io.BytesIO(m3u_bytes),
+                filename="Open_in_VLC.m3u",
+                caption="Tap this file → Open with VLC"
+            )
+        except Exception as e:
+            log.warning("Could not send m3u file: %s", e)
+
     except Exception as e:
         log.exception("FILE RETRIEVAL ERROR")
         await msg.reply_text(f"❌ Error: {type(e).__name__}: {e}")
@@ -600,26 +611,28 @@ async def play_page(request: web.Request):
         raise web.HTTPNotFound(text="Stream not found or expired.")
 
     base = public_base_url()
-    is_https = base.startswith("https://")
-    scheme = "https" if is_https else "http"
+    scheme = "https" if base.startswith("https://") else "http"
     host = base.split("://", 1)[1].rstrip("/")
     filename = item["filename"]
     qname = quote(filename, safe="")
     mime = item["mime"]
-
     direct = f"{base}/stream/{key}/{qname}"
+
     intent_type = "video/*" if mime.startswith("video") else (
         "audio/*" if mime.startswith("audio") else "*/*"
     )
-
-    # Android intent launches VLC directly
     intent = (
         f"intent://{host}/stream/{key}/{qname}"
         f"#Intent;scheme={scheme};package=org.videolan.vlc;"
-        f"type={intent_type};S.title={filename};end"
+        f"type={intent_type};end"
     )
-    # Alternative vlc:// scheme
     vlc_link = f"vlc://{direct}"
+
+    player = ""
+    if mime.startswith("video"):
+        player = f'<video controls autoplay playsinline src="{direct}"></video>'
+    elif mime.startswith("audio"):
+        player = f'<audio controls autoplay src="{direct}"></audio>'
 
     html = f"""<!doctype html>
 <html>
@@ -628,30 +641,24 @@ async def play_page(request: web.Request):
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>▶ {filename}</title>
 <style>
-body {{ font-family: sans-serif; padding: 20px; background: #111; color: #eee; text-align: center; }}
-h2 {{ font-size: 18px; word-break: break-word; }}
-a.btn {{ display: block; padding: 16px; margin: 12px 0; text-align: center;
+body {{ font-family: sans-serif; padding: 16px; background: #111; color: #eee; text-align: center; }}
+video, audio {{ width: 100%; max-height: 60vh; background: #000; border-radius: 8px; margin-bottom: 12px; }}
+h2 {{ font-size: 16px; word-break: break-word; }}
+a.btn {{ display: block; padding: 14px; margin: 10px 0; text-align: center;
          background: #ff6600; color: #fff; text-decoration: none; border-radius: 10px;
-         font-weight: bold; font-size: 17px; }}
+         font-weight: bold; font-size: 16px; }}
 a.alt {{ background: #2b6cb0; }}
 button.copy {{ width: 100%; padding: 12px; margin: 8px 0; background: #2f855a;
                color: #fff; border: none; border-radius: 8px; font-weight: bold; }}
 code {{ display: block; padding: 10px; background: #222; word-break: break-all;
         border-radius: 6px; font-size: 12px; text-align: left; }}
 </style>
-<script>
-function launchVlc() {{
-  window.location.href = "{intent}";
-}}
-window.addEventListener("load", () => {{
-  setTimeout(launchVlc, 300);
-}});
-</script>
 </head>
 <body>
 <h2>▶ {filename}</h2>
 <p>{item['size'] / MB:.2f} MB</p>
-<a class="btn" href="{intent}">▶ Open in VLC App</a>
+{player}
+<a class="btn" href="{intent}">▶ Open in VLC (use external browser)</a>
 <a class="btn alt" href="{vlc_link}">▶ Try vlc:// Link</a>
 <button class="copy" onclick="navigator.clipboard.writeText('{direct}')">Copy Stream URL</button>
 <code>{direct}</code>
