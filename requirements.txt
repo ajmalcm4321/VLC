@@ -1,3 +1,4 @@
 telethon
 python-telegram-bot
 aiohttp
+libtorrent==2.1.3
