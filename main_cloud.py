@@ -614,10 +614,17 @@ async def stream_file(request: web.Request):
     )
 
     queues = [asyncio.Queue(maxsize=1) for _ in range(workers)]
+    worker_stats = [
+        {"chunks": 0, "bytes": 0, "fetch_seconds": 0.0, "max_fetch_seconds": 0.0}
+        for _ in range(workers)
+    ]
+    queue_wait_seconds = 0.0
+    write_seconds = 0.0
 
     async def worker(k):
         idx = k
         gen = None
+        stats = worker_stats[k]
 
         def open_gen(off):
             nonlocal gen
@@ -641,10 +648,19 @@ async def stream_file(request: web.Request):
                 for attempt in range(3):
                     try:
                         await TG_SEM.acquire()
+                        fetch_started = time.monotonic()
                         try:
                             data = await gen.__anext__()
                         finally:
+                            stats["fetch_seconds"] += time.monotonic() - fetch_started
                             TG_SEM.release()
+                        if data:
+                            fetch_elapsed = time.monotonic() - fetch_started
+                            stats["chunks"] += 1
+                            stats["bytes"] += len(data)
+                            stats["max_fetch_seconds"] = max(
+                                stats["max_fetch_seconds"], fetch_elapsed
+                            )
                         break
                     except StopAsyncIteration:
                         data = b""
@@ -696,21 +712,34 @@ async def stream_file(request: web.Request):
                     await gen.aclose()
                 except Exception:
                     pass
+            elapsed_fetch = stats["fetch_seconds"]
+            avg_fetch = elapsed_fetch / stats["chunks"] if stats["chunks"] else 0
+            log.info(
+                "Stream worker key=%s worker=%s chunks=%s bytes=%.2fMB "
+                "fetch_total=%.2fs fetch_avg=%.3fs fetch_max=%.3fs",
+                key, k, stats["chunks"], stats["bytes"] / MB,
+                elapsed_fetch, avg_fetch, stats["max_fetch_seconds"],
+            )
 
     tasks = [asyncio.create_task(worker(k)) for k in range(workers)]
 
     try:
         for i in range(total_chunks):
             k = i % workers
+            queue_started = time.monotonic()
             _, data, err = await queues[k].get()
+            queue_wait_seconds += time.monotonic() - queue_started
             if err is not None:
                 log.error(
                     "STREAM ERROR key=%s chunk=%s abs_chunk=%s: %s: %s",
                     key, i, start_chunk_idx + i, type(err).__name__, err,
                 )
                 break
+            write_started = time.monotonic()
             if await write_data(data or b""):
+                write_seconds += time.monotonic() - write_started
                 break
+            write_seconds += time.monotonic() - write_started
 
         if remaining <= 0:
             await response.write_eof()
@@ -718,8 +747,10 @@ async def stream_file(request: web.Request):
         elapsed = time.monotonic() - started
         speed = (sent / MB) / elapsed if elapsed > 0 else 0
         log.info(
-            "Stream done key=%s sent=%.2fMB/%.2fMB in %.2fs (%.2f MB/s)",
+            "Stream done key=%s sent=%.2fMB/%.2fMB in %.2fs (%.2f MB/s) "
+            "queue_wait=%.2fs response_write=%.2fs",
             key, sent / MB, content_length / MB, elapsed, speed,
+            queue_wait_seconds, write_seconds,
         )
         if remaining > 0:
             log.warning("Stream ended early key=%s missing=%s bytes", key, remaining)
