@@ -1,4 +1,5 @@
 name: Torrent checks and regression suite
+# This CI check also validates concurrent seek scheduling.
 
 on:
   push:
