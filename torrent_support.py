@@ -174,6 +174,7 @@ class TorrentManager:
         handle = job["handle"]
         piece_len = job["piece_length"]
         file_offset = job["file_offset"]
+        last_piece = (file_offset + end) // piece_len
         deadline = time.monotonic() + PIECE_WAIT_TIMEOUT
         pos = start
 
@@ -190,8 +191,7 @@ class TorrentManager:
 
                 # Keep the prefetch window small. Large lookahead windows can
                 # make libtorrent fetch far beyond what VLC is about to play.
-                lookahead_end = min(last_piece := (file_offset + end) // piece_len,
-                                    piece + LOOKAHEAD_PIECES)
+                lookahead_end = min(last_piece, piece + LOOKAHEAD_PIECES)
                 for ahead_piece in range(piece + 1, lookahead_end + 1):
                     if not handle.have_piece(ahead_piece):
                         handle.set_piece_deadline(
@@ -218,7 +218,10 @@ class TorrentManager:
             # than spinning forever on an empty read.
             read_deadline = time.monotonic() + READ_WAIT_TIMEOUT
             while True:
-                data = await asyncio.to_thread(self._read, job["file_path"], pos, amount)
+                try:
+                    data = await asyncio.to_thread(self._read, job["file_path"], pos, amount)
+                except FileNotFoundError:
+                    data = b""
                 if data:
                     break
                 if time.monotonic() > read_deadline:
