@@ -326,11 +326,13 @@ async def receive_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
         log.info("Stream ready key=%s file=%s size=%s chunk=%s", key, filename, size, chunk)
 
         try:
-            m3u_bytes = f"#EXTM3U\n#EXTINF:-1,{filename}\n{direct_url}\n".encode("utf-8")
+            # Use the widely recognized UTF-8 M3U8 extension and CRLF line endings
+            # so Android/VLC can identify and parse the playlist reliably.
+            m3u_bytes = f"#EXTM3U\r\n#EXTINF:-1,{filename}\r\n{direct_url}\r\n".encode("utf-8")
             await msg.reply_document(
                 document=io.BytesIO(m3u_bytes),
-                filename="Open_in_VLC.m3u",
-                caption="Tap this file → Open with VLC"
+                filename="Open_in_VLC.m3u8",
+                caption="Tap this playlist → Open with VLC"
             )
         except Exception as e:
             log.warning("Could not send m3u file: %s", e)
