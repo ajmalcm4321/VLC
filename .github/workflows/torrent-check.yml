@@ -1,4 +1,4 @@
-name: Torrent checks
+name: Torrent checks and regression suite
 
 on:
   push:
