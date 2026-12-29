@@ -26,6 +26,7 @@ LOOKAHEAD_STEP_MS = 50
 LOOKAHEAD_PIECES = 3
 PIECE_POLL_SECONDS = 0.05
 READ_WAIT_TIMEOUT = 10
+REQUEST_PRIORITY_STEP_MS = 1000
 
 
 class TorrentManager:
@@ -96,6 +97,9 @@ class TorrentManager:
                 "filename": None,
                 "size": 0,
                 "started": time.monotonic(),
+                "stream_seq": 0,
+                "stream_requests": {},
+                "stream_lock": asyncio.Lock(),
             }
 
         try:
@@ -164,6 +168,78 @@ class TorrentManager:
             "filename": job.get("filename"),
         }
 
+    def _apply_stream_priorities(self, job):
+        """Rebuild piece deadlines for all live HTTP range requests.
+
+        The newest request gets first priority (useful for seeking), while older
+        requests stay scheduled rather than being cancelled. The union is small
+        because each request only contributes its current piece and lookahead.
+        """
+        handle = job["handle"]
+        handle.clear_piece_deadlines()
+        priorities = {}
+
+        requests = sorted(
+            job["stream_requests"].values(),
+            key=lambda item: item["sequence"],
+            reverse=True,
+        )
+        for rank, request in enumerate(requests):
+            rank_delay = rank * REQUEST_PRIORITY_STEP_MS
+            current_piece = request["piece"]
+            last_piece = request["last_piece"]
+
+            if not handle.have_piece(current_piece):
+                priorities[current_piece] = min(
+                    priorities.get(current_piece, float("inf")),
+                    CURRENT_PIECE_DEADLINE_MS + rank_delay,
+                )
+
+            for distance in range(1, LOOKAHEAD_PIECES + 1):
+                piece = current_piece + distance
+                if piece > last_piece or handle.have_piece(piece):
+                    continue
+                deadline = (
+                    LOOKAHEAD_DEADLINE_MS
+                    + (distance - 1) * LOOKAHEAD_STEP_MS
+                    + rank_delay
+                )
+                priorities[piece] = min(
+                    priorities.get(piece, float("inf")),
+                    deadline,
+                )
+
+        for piece, deadline in sorted(priorities.items(), key=lambda item: item[1]):
+            handle.set_piece_deadline(piece, deadline)
+
+    async def _register_stream(self, job, first_piece, last_piece):
+        async with job["stream_lock"]:
+            if self.active is not job:
+                raise LookupError("Torrent was stopped before streaming began.")
+            job["stream_seq"] += 1
+            stream_id = job["stream_seq"]
+            job["stream_requests"][stream_id] = {
+                "sequence": stream_id,
+                "piece": first_piece,
+                "last_piece": last_piece,
+            }
+            self._apply_stream_priorities(job)
+            return stream_id
+
+    async def _update_stream_piece(self, job, stream_id, piece):
+        async with job["stream_lock"]:
+            request = job["stream_requests"].get(stream_id)
+            if request is None or self.active is not job:
+                return
+            request["piece"] = piece
+            self._apply_stream_priorities(job)
+
+    async def _unregister_stream(self, job, stream_id):
+        async with job["stream_lock"]:
+            job["stream_requests"].pop(stream_id, None)
+            if self.active is job:
+                self._apply_stream_priorities(job)
+
     async def stream(self, key, start, end, response):
         job = self.active
         if not job or job["id"] != key or job["file_index"] is None:
@@ -174,63 +250,58 @@ class TorrentManager:
         handle = job["handle"]
         piece_len = job["piece_length"]
         file_offset = job["file_offset"]
+        first_piece = (file_offset + start) // piece_len
         last_piece = (file_offset + end) // piece_len
+        stream_id = await self._register_stream(job, first_piece, last_piece)
+
         deadline = time.monotonic() + PIECE_WAIT_TIMEOUT
         pos = start
-
-        # VLC may keep multiple HTTP range requests open at once. Do not cancel
-        # an older request or clear torrent-wide deadlines when another range
-        # arrives; each request serves its own bytes and adds piece priorities.
-        while pos <= end:
-            if self.active is not job:
-                raise LookupError("Torrent was stopped while streaming.")
-
-            piece = (file_offset + pos) // piece_len
-            if not handle.have_piece(piece):
-                handle.set_piece_deadline(piece, CURRENT_PIECE_DEADLINE_MS)
-
-                # Keep the prefetch window small. Large lookahead windows can
-                # make libtorrent fetch far beyond what VLC is about to play.
-                lookahead_end = min(last_piece, piece + LOOKAHEAD_PIECES)
-                for ahead_piece in range(piece + 1, lookahead_end + 1):
-                    if not handle.have_piece(ahead_piece):
-                        handle.set_piece_deadline(
-                            ahead_piece,
-                            LOOKAHEAD_DEADLINE_MS
-                            + (ahead_piece - piece - 1) * LOOKAHEAD_STEP_MS,
-                        )
-
-            while not handle.have_piece(piece):
+        try:
+            while pos <= end:
                 if self.active is not job:
-                    raise LookupError("Torrent was stopped while waiting for a piece.")
-                if time.monotonic() > deadline:
-                    raise TimeoutError("Torrent is too slow: required piece did not arrive.")
-                await asyncio.sleep(PIECE_POLL_SECONDS)
+                    raise LookupError("Torrent was stopped while streaming.")
 
-            piece_end = min(
-                end + 1,
-                ((file_offset + pos) // piece_len + 1) * piece_len - file_offset,
-            )
-            amount = min(CHUNK_SIZE, piece_end - pos)
+                piece = (file_offset + pos) // piece_len
+                while not handle.have_piece(piece):
+                    if self.active is not job:
+                        raise LookupError("Torrent was stopped while waiting for a piece.")
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("Torrent is too slow: required piece did not arrive.")
+                    await asyncio.sleep(PIECE_POLL_SECONDS)
 
-            # libtorrent marks a piece complete just before the file is always
-            # immediately readable on every filesystem. Retry briefly rather
-            # than spinning forever on an empty read.
-            read_deadline = time.monotonic() + READ_WAIT_TIMEOUT
-            while True:
-                try:
-                    data = await asyncio.to_thread(self._read, job["file_path"], pos, amount)
-                except FileNotFoundError:
-                    data = b""
-                if data:
-                    break
-                if time.monotonic() > read_deadline:
-                    raise TimeoutError("Downloaded torrent piece is not readable from disk.")
-                await asyncio.sleep(PIECE_POLL_SECONDS)
+                piece_end = min(
+                    end + 1,
+                    ((file_offset + pos) // piece_len + 1) * piece_len - file_offset,
+                )
+                amount = min(CHUNK_SIZE, piece_end - pos)
 
-            await response.write(data)
-            pos += len(data)
-            deadline = time.monotonic() + PIECE_WAIT_TIMEOUT
+                # Retry briefly if the completed piece is not yet readable.
+                read_deadline = time.monotonic() + READ_WAIT_TIMEOUT
+                while True:
+                    try:
+                        data = await asyncio.to_thread(
+                            self._read, job["file_path"], pos, amount
+                        )
+                    except FileNotFoundError:
+                        data = b""
+                    if data:
+                        break
+                    if time.monotonic() > read_deadline:
+                        raise TimeoutError(
+                            "Downloaded torrent piece is not readable from disk."
+                        )
+                    await asyncio.sleep(PIECE_POLL_SECONDS)
+
+                await response.write(data)
+                pos += len(data)
+                deadline = time.monotonic() + PIECE_WAIT_TIMEOUT
+
+                if pos <= end:
+                    next_piece = (file_offset + pos) // piece_len
+                    if next_piece != piece:
+                        await self._update_stream_piece(job, stream_id, next_piece)
+        finally:
+            await self._unregister_stream(job, stream_id)
 
     @staticmethod
     def _read(path, offset, amount):
