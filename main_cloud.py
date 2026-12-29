@@ -52,8 +52,14 @@ if cfg_path.exists():
     CONFIG = json.loads(cfg_path.read_text(encoding="utf-8"))
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN") or CONFIG.get("BOT_TOKEN")
-API_ID = int(os.environ.get("API_ID") or CONFIG.get("API_ID"))
+TORRENT_TEST_MODE = os.environ.get("TORRENT_TEST_MODE", "").strip().lower() in ("1", "true", "yes")
+API_ID_RAW = os.environ.get("API_ID") or CONFIG.get("API_ID")
 API_HASH = os.environ.get("API_HASH") or CONFIG.get("API_HASH")
+API_ID = int(API_ID_RAW) if API_ID_RAW else None
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN environment variable is required.")
+if not TORRENT_TEST_MODE and (not API_ID or not API_HASH):
+    raise RuntimeError("API_ID and API_HASH are required outside TORRENT_TEST_MODE.")
 STRING_SESSION = os.environ.get("STRING_SESSION", "").strip()
 
 LISTEN_HOST = "0.0.0.0"
@@ -87,8 +93,8 @@ else:
 
 client = TelegramClient(
     session_obj,
-    API_ID,
-    API_HASH,
+    API_ID or 0,
+    API_HASH or "torrent-test-mode-disabled",
     use_ipv6=False,
     connection_retries=5,
     request_retries=5,
@@ -817,23 +823,23 @@ async def main():
     TG_SEM = asyncio.Semaphore(GLOBAL_TG_LIMIT)
     REFRESH_LOCK = asyncio.Lock()
 
-    log.info("Connecting Telegram user account...")
-    await client.start()
-    log.info("User account connected.")
+    if not TORRENT_TEST_MODE:
+        log.info("Connecting Telegram user account...")
+        await client.start()
+        log.info("User account connected.")
 
     application = Application.builder().token(BOT_TOKEN).build()
-    bot_info = await application.bot.get_me()
-
-    try:
-        bot_entity = await client.get_entity(bot_info.id)
-    except Exception:
-        bot_entity = await client.get_entity(bot_info.username)
-
-    log.info(
-        "Bot entity resolved: id=%s username=%s",
-        bot_entity.id,
-        getattr(bot_entity, "username", None),
-    )
+    if not TORRENT_TEST_MODE:
+        bot_info = await application.bot.get_me()
+        try:
+            bot_entity = await client.get_entity(bot_info.id)
+        except Exception:
+            bot_entity = await client.get_entity(bot_info.username)
+        log.info(
+            "Bot entity resolved: id=%s username=%s",
+            bot_entity.id,
+            getattr(bot_entity, "username", None),
+        )
 
     application.add_handler(CommandHandler("start", start_cmd))
     application.add_handler(CommandHandler("help", start_cmd))
@@ -841,19 +847,17 @@ async def main():
     application.add_handler(CommandHandler("torrentstop", torrent_stop_cmd))
     application.add_handler(MessageHandler(filters.Document.ALL, receive_torrent_document), group=-1)
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, receive_torrent_link))
-    application.add_handler(
-        MessageHandler(
-            filters.Document.ALL | filters.VIDEO | filters.AUDIO,
-            receive_file,
+    if not TORRENT_TEST_MODE:
+        application.add_handler(
+            MessageHandler(filters.Document.ALL | filters.VIDEO | filters.AUDIO, receive_file)
         )
-    )
 
     await application.initialize()
     await application.start()
     await application.updater.start_polling()
     runner = await start_server()
 
-    log.info("BOT READY. Forward a video to the bot.")
+    log.info("BOT READY. torrent_test_mode=%s", TORRENT_TEST_MODE)
 
     try:
         await asyncio.Event().wait()
@@ -864,7 +868,8 @@ async def main():
         await application.shutdown()
         await runner.cleanup()
         await torrent_manager.stop()
-        await client.disconnect()
+        if not TORRENT_TEST_MODE:
+            await client.disconnect()
 
 
 if __name__ == "__main__":
