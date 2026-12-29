@@ -120,7 +120,7 @@ class TorrentStreamTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = pathlib.Path(folder) / "video.mp4"
             path.write_bytes(data)
-            handle = FakeHandle(available={2, 3})
+            handle = FakeHandle(available={2, 3, 4})
             manager = make_manager(path, len(data), 256, handle, file_offset=512)
             response = MemoryResponse()
             await manager.stream("test-job", 100, 599, response)
