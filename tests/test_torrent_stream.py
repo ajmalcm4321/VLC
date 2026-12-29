@@ -63,6 +63,9 @@ def make_manager(path, data_size, piece_length, handle, file_offset=0):
         "size": data_size,
         "piece_length": piece_length,
         "file_offset": file_offset,
+        "stream_seq": 0,
+        "stream_requests": {},
+        "stream_lock": asyncio.Lock(),
     }
     return manager
 
