@@ -428,17 +428,20 @@ async def torrent_stream(request: web.Request):
     if request.method == "HEAD":
         return web.Response(status=status, headers=headers)
     response = web.StreamResponse(status=status, headers=headers)
-    await response.prepare(request)
     try:
+        await response.prepare(request)
         await torrent_manager.stream(key, start, end, response)
         await response.write_eof()
-    except (ConnectionResetError, BrokenPipeError):
-        log.info("Torrent player disconnected key=%s", key)
     except asyncio.CancelledError:
         log.info("Torrent stream cancelled key=%s", key)
         raise
+    except (ConnectionResetError, ClientConnectionResetError, BrokenPipeError):
+        log.info("Torrent player disconnected key=%s", key)
     except Exception:
         log.exception("TORRENT STREAM ERROR key=%s", key)
+        # Headers may already have been sent with a Content-Length. Close the
+        # connection instead of letting the client treat a partial body as OK.
+        response.force_close()
     return response
 
 
