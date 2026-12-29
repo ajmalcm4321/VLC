@@ -99,7 +99,7 @@ class TorrentManager:
                 if status.has_metadata:
                     break
                 if status.errc:
-                    raise RuntimeError(str(status.errc))
+                    raise RuntimeError(f"Torrent engine: {status.errc.message()} (code {status.errc.value()})")
                 await asyncio.sleep(1)
             else:
                 raise TimeoutError("Torrent metadata did not arrive within 2 minutes.")
