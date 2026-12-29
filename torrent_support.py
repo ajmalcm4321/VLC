@@ -90,6 +90,8 @@ class TorrentManager:
                 "filename": None,
                 "size": 0,
                 "started": time.monotonic(),
+                "stream_counter": 0,
+                "primary_stream": None,
             }
 
         try:
@@ -165,24 +167,56 @@ class TorrentManager:
         handle = job["handle"]
         piece_len = job["piece_length"]
         file_offset = job["file_offset"]
+        # A newer VLC range request usually means the user has seeked. Give
+        # that request ownership of piece scheduling and discard stale deadlines.
+        job["stream_counter"] = job.get("stream_counter", 0) + 1
+        stream_id = job["stream_counter"]
+        job["primary_stream"] = stream_id
+
         first_piece = (file_offset + start) // piece_len
         last_piece = (file_offset + end) // piece_len
+        try:
+            handle.clear_piece_deadlines()
+        except AttributeError:
+            # Compatibility fallback for bindings without clear_piece_deadlines.
+            # Reset the known pieces in this request's range instead.
+            for piece_index in range(first_piece, last_piece + 1):
+                handle.reset_piece_deadline(piece_index)
+
         deadline = time.monotonic() + PIECE_WAIT_TIMEOUT
         pos = start
         while pos <= end:
+            # If VLC opened a newer range request, this connection is stale.
+            if job.get("primary_stream") != stream_id:
+                return
+
             piece = (file_offset + pos) // piece_len
             if not handle.have_piece(piece):
-                handle.set_piece_deadline(piece, 1000)
+                handle.set_piece_deadline(piece, 500)
+                # Prioritise a short window ahead so playback can continue
+                # without waiting for each piece to finish before scheduling the next.
+                lookahead_end = min(last_piece, piece + 19)
+                for ahead_piece in range(piece + 1, lookahead_end + 1):
+                    if not handle.have_piece(ahead_piece):
+                        handle.set_piece_deadline(
+                            ahead_piece, 1500 + (ahead_piece - piece - 1) * 250
+                        )
+
             while not handle.have_piece(piece):
+                if job.get("primary_stream") != stream_id:
+                    return
                 if time.monotonic() > deadline:
                     raise TimeoutError("Torrent is too slow: required piece did not arrive.")
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(0.1)
+
             piece_end = min(end + 1, ((file_offset + pos) // piece_len + 1) * piece_len - file_offset)
             amount = min(CHUNK_SIZE, piece_end - pos)
             data = await asyncio.to_thread(self._read, job["file_path"], pos, amount)
             if not data:
                 await asyncio.sleep(0.1)
                 continue
+            if job.get("primary_stream") != stream_id:
+                return
             await response.write(data)
             pos += len(data)
             deadline = time.monotonic() + PIECE_WAIT_TIMEOUT
