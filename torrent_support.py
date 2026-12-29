@@ -23,8 +23,9 @@ CHUNK_SIZE = 256 * 1024
 CURRENT_PIECE_DEADLINE_MS = 100
 LOOKAHEAD_DEADLINE_MS = 250
 LOOKAHEAD_STEP_MS = 50
-LOOKAHEAD_PIECES = 19
+LOOKAHEAD_PIECES = 3
 PIECE_POLL_SECONDS = 0.05
+READ_WAIT_TIMEOUT = 10
 
 
 class TorrentManager:
@@ -95,8 +96,6 @@ class TorrentManager:
                 "filename": None,
                 "size": 0,
                 "started": time.monotonic(),
-                "stream_counter": 0,
-                "primary_stream": None,
             }
 
         try:
@@ -169,59 +168,63 @@ class TorrentManager:
         job = self.active
         if not job or job["id"] != key or job["file_index"] is None:
             raise LookupError("Torrent stream not found or expired.")
+        if start < 0 or end < start or end >= job["size"]:
+            raise ValueError("Invalid torrent byte range.")
+
         handle = job["handle"]
         piece_len = job["piece_length"]
         file_offset = job["file_offset"]
-        # A newer VLC range request usually means the user has seeked. Give
-        # that request ownership of piece scheduling and discard stale deadlines.
-        job["stream_counter"] = job.get("stream_counter", 0) + 1
-        stream_id = job["stream_counter"]
-        job["primary_stream"] = stream_id
-
-        first_piece = (file_offset + start) // piece_len
-        last_piece = (file_offset + end) // piece_len
-        try:
-            handle.clear_piece_deadlines()
-        except AttributeError:
-            # Compatibility fallback for bindings without clear_piece_deadlines.
-            # Reset the known pieces in this request's range instead.
-            for piece_index in range(first_piece, last_piece + 1):
-                handle.reset_piece_deadline(piece_index)
-
         deadline = time.monotonic() + PIECE_WAIT_TIMEOUT
         pos = start
+
+        # VLC may keep multiple HTTP range requests open at once. Do not cancel
+        # an older request or clear torrent-wide deadlines when another range
+        # arrives; each request serves its own bytes and adds piece priorities.
         while pos <= end:
-            # If VLC opened a newer range request, this connection is stale.
-            if job.get("primary_stream") != stream_id:
-                return
+            if self.active is not job:
+                raise LookupError("Torrent was stopped while streaming.")
 
             piece = (file_offset + pos) // piece_len
             if not handle.have_piece(piece):
                 handle.set_piece_deadline(piece, CURRENT_PIECE_DEADLINE_MS)
-                # Prioritise a short window ahead so playback can continue
-                # without waiting for each piece to finish before scheduling the next.
-                lookahead_end = min(last_piece, piece + LOOKAHEAD_PIECES)
+
+                # Keep the prefetch window small. Large lookahead windows can
+                # make libtorrent fetch far beyond what VLC is about to play.
+                lookahead_end = min(last_piece := (file_offset + end) // piece_len,
+                                    piece + LOOKAHEAD_PIECES)
                 for ahead_piece in range(piece + 1, lookahead_end + 1):
                     if not handle.have_piece(ahead_piece):
                         handle.set_piece_deadline(
-                            ahead_piece, LOOKAHEAD_DEADLINE_MS + (ahead_piece - piece - 1) * LOOKAHEAD_STEP_MS
+                            ahead_piece,
+                            LOOKAHEAD_DEADLINE_MS
+                            + (ahead_piece - piece - 1) * LOOKAHEAD_STEP_MS,
                         )
 
             while not handle.have_piece(piece):
-                if job.get("primary_stream") != stream_id:
-                    return
+                if self.active is not job:
+                    raise LookupError("Torrent was stopped while waiting for a piece.")
                 if time.monotonic() > deadline:
                     raise TimeoutError("Torrent is too slow: required piece did not arrive.")
                 await asyncio.sleep(PIECE_POLL_SECONDS)
 
-            piece_end = min(end + 1, ((file_offset + pos) // piece_len + 1) * piece_len - file_offset)
+            piece_end = min(
+                end + 1,
+                ((file_offset + pos) // piece_len + 1) * piece_len - file_offset,
+            )
             amount = min(CHUNK_SIZE, piece_end - pos)
-            data = await asyncio.to_thread(self._read, job["file_path"], pos, amount)
-            if not data:
-                await asyncio.sleep(0.1)
-                continue
-            if job.get("primary_stream") != stream_id:
-                return
+
+            # libtorrent marks a piece complete just before the file is always
+            # immediately readable on every filesystem. Retry briefly rather
+            # than spinning forever on an empty read.
+            read_deadline = time.monotonic() + READ_WAIT_TIMEOUT
+            while True:
+                data = await asyncio.to_thread(self._read, job["file_path"], pos, amount)
+                if data:
+                    break
+                if time.monotonic() > read_deadline:
+                    raise TimeoutError("Downloaded torrent piece is not readable from disk.")
+                await asyncio.sleep(PIECE_POLL_SECONDS)
+
             await response.write(data)
             pos += len(data)
             deadline = time.monotonic() + PIECE_WAIT_TIMEOUT
