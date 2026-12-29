@@ -17,6 +17,8 @@ from aiohttp import web
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from torrent_support import torrent_manager
+
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -251,14 +253,17 @@ async def find_telethon_message(ptb_msg):
 # ---------------- BOT HANDLERS ----------------
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
-        "Forward or send a video, audio file, or document here.\n"
-        "I will create a VLC stream link for it."
+        "Forward or send a video/audio/document for a VLC link.\n"
+        "Send a magnet link, .torrent file, or direct .torrent URL to stream a torrent.\n"
+        "Use /torrentstatus and /torrentstop to manage the single active torrent."
     )
 
 
 async def receive_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     if not msg or not (msg.document or msg.video or msg.audio):
+        return
+    if msg.document and (msg.document.file_name or "").lower().endswith(".torrent"):
         return
 
     try:
@@ -327,6 +332,122 @@ async def receive_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         log.exception("FILE RETRIEVAL ERROR")
         await msg.reply_text(f"❌ Error: {type(e).__name__}: {e}")
+
+
+# ---------------- TORRENT HANDLERS ----------------
+async def receive_torrent_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    doc = msg.document if msg else None
+    if not doc or not (doc.file_name or "").lower().endswith(".torrent"):
+        return
+    try:
+        if doc.file_size and doc.file_size > 5 * MB:
+            raise ValueError("Torrent file must be 5 MB or smaller.")
+        tg_file = await context.bot.get_file(doc.file_id)
+        data = bytes(await tg_file.download_as_bytearray())
+        job = await torrent_manager.add("uploaded.torrent", data)
+        await send_torrent_ready(msg, job)
+    except Exception as exc:
+        log.exception("TORRENT UPLOAD ERROR")
+        await msg.reply_text(f"❌ Torrent error: {type(exc).__name__}: {exc}")
+
+
+async def receive_torrent_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    source = (msg.text or "").strip() if msg else ""
+    if not (source.lower().startswith("magnet:?") or source.lower().startswith(("http://", "https://"))):
+        return
+    try:
+        job = await torrent_manager.add(source)
+        await send_torrent_ready(msg, job)
+    except Exception as exc:
+        log.exception("TORRENT LINK ERROR")
+        await msg.reply_text(f"❌ Torrent error: {type(exc).__name__}: {exc}")
+
+
+async def send_torrent_ready(msg, job):
+    base = public_base_url()
+    stream_url = f"{base}/torrent/{job['id']}/{quote(job['filename'], safe='')}"
+    play_url = f"{base}/torrent-play/{job['id']}"
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("▶ Open torrent in VLC", url=play_url)]
+    ])
+    await msg.reply_text(
+        f"✅ Torrent added\n"
+        f"📁 {job['torrent_name']}\n"
+        f"🎬 {job['filename']}\n"
+        f"📦 {job['size'] / MB:.1f} MB\n\n"
+        f"Streaming URL (downloads as you watch):\n{stream_url}\n\n"
+        f"Only one torrent can be active at a time. Use /torrentstop when finished.",
+        reply_markup=keyboard,
+    )
+
+
+async def torrent_status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    status = torrent_manager.status()
+    if not status:
+        await update.effective_message.reply_text("No active torrent.")
+        return
+    await update.effective_message.reply_text(
+        f"🎬 {status['filename'] or status['name']}\n"
+        f"Progress: {status['progress']:.1f}%\n"
+        f"Download: {status['download_rate'] / 1024:.1f} KB/s\n"
+        f"Peers: {status['peers']}\n"
+        f"Selected file: {status['size'] / MB:.1f} MB"
+    )
+
+
+async def torrent_stop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await torrent_manager.stop()
+    await update.effective_message.reply_text("Torrent stopped and temporary data cleared.")
+
+
+async def torrent_stream(request: web.Request):
+    key = request.match_info["key"]
+    job = torrent_manager.active
+    if not job or job["id"] != key or job["file_index"] is None:
+        raise web.HTTPNotFound(text="Torrent stream not found or expired.")
+    size = job["size"]
+    start, end, status = parse_range(request.headers.get("Range"), size)
+    mime = mimetypes.guess_type(job["filename"])[0] or "application/octet-stream"
+    headers = {
+        "Content-Type": mime,
+        "Content-Length": str(end - start + 1),
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": f'inline; filename="{job["filename"]}"',
+        "Cache-Control": "no-store",
+    }
+    if status == 206:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    if request.method == "HEAD":
+        return web.Response(status=status, headers=headers)
+    response = web.StreamResponse(status=status, headers=headers)
+    await response.prepare(request)
+    try:
+        await torrent_manager.stream(key, start, end, response)
+        await response.write_eof()
+    except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+        log.info("Torrent player disconnected key=%s", key)
+    except Exception as exc:
+        log.exception("TORRENT STREAM ERROR key=%s", key)
+    return response
+
+
+async def torrent_play_page(request: web.Request):
+    key = request.match_info["key"]
+    job = torrent_manager.active
+    if not job or job["id"] != key:
+        raise web.HTTPNotFound(text="Torrent stream not found or expired.")
+    base = public_base_url()
+    direct = f"{base}/torrent/{key}/{quote(job['filename'], safe='')}"
+    host = base.split("://", 1)[-1].rstrip("/")
+    html = f"""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Open in VLC</title></head><body style="font-family:sans-serif;background:#111;color:#fff;padding:20px">
+    <h3>{job['filename']}</h3><p>Streaming while torrent downloads.</p>
+    <a style="display:block;padding:16px;background:#f60;color:white;border-radius:8px;text-align:center"
+    href="intent://{host}/torrent/{key}/{quote(job['filename'], safe='')}#Intent;scheme=https;package=org.videolan.vlc;type=video/*;end">Open in VLC</a>
+    <p><a style="color:#8cf" href="{direct}">Direct stream</a></p></body></html>"""
+    return web.Response(text=html, content_type="text/html")
 
 
 # ---------------- HTTP STREAMING ----------------
@@ -674,6 +795,9 @@ async def health(request: web.Request):
 async def start_server():
     app = web.Application()
     app.router.add_get("/health", health)
+    app.router.add_route("GET", "/torrent/{key}/{filename}", torrent_stream)
+    app.router.add_route("HEAD", "/torrent/{key}/{filename}", torrent_stream)
+    app.router.add_get("/torrent-play/{key}", torrent_play_page)
     app.router.add_get("/stream/{key}", stream_file)
     app.router.add_get("/stream/{key}/{filename}", stream_file)
     app.router.add_get("/play/{key}", play_page)
@@ -713,6 +837,10 @@ async def main():
 
     application.add_handler(CommandHandler("start", start_cmd))
     application.add_handler(CommandHandler("help", start_cmd))
+    application.add_handler(CommandHandler("torrentstatus", torrent_status_cmd))
+    application.add_handler(CommandHandler("torrentstop", torrent_stop_cmd))
+    application.add_handler(MessageHandler(filters.Document.ALL, receive_torrent_document))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, receive_torrent_link))
     application.add_handler(
         MessageHandler(
             filters.Document.ALL | filters.VIDEO | filters.AUDIO,
@@ -735,6 +863,7 @@ async def main():
         await application.stop()
         await application.shutdown()
         await runner.cleanup()
+        await torrent_manager.stop()
         await client.disconnect()
 
 
