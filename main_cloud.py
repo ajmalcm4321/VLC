@@ -613,7 +613,7 @@ async def stream_file(request: web.Request):
         chunk, workers, cached_prefix,
     )
 
-    queues = [asyncio.Queue(maxsize=1) for _ in range(workers)]
+    queues = [asyncio.Queue(maxsize=3) for _ in range(workers)]
     worker_stats = [
         {"chunks": 0, "bytes": 0, "fetch_seconds": 0.0, "max_fetch_seconds": 0.0}
         for _ in range(workers)
