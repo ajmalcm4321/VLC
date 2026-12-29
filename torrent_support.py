@@ -20,6 +20,11 @@ MAX_TORRENT_BYTES = 5 * 1024 * 1024
 METADATA_TIMEOUT = 120
 PIECE_WAIT_TIMEOUT = 180
 CHUNK_SIZE = 256 * 1024
+CURRENT_PIECE_DEADLINE_MS = 100
+LOOKAHEAD_DEADLINE_MS = 250
+LOOKAHEAD_STEP_MS = 50
+LOOKAHEAD_PIECES = 19
+PIECE_POLL_SECONDS = 0.05
 
 
 class TorrentManager:
@@ -192,14 +197,14 @@ class TorrentManager:
 
             piece = (file_offset + pos) // piece_len
             if not handle.have_piece(piece):
-                handle.set_piece_deadline(piece, 500)
+                handle.set_piece_deadline(piece, CURRENT_PIECE_DEADLINE_MS)
                 # Prioritise a short window ahead so playback can continue
                 # without waiting for each piece to finish before scheduling the next.
-                lookahead_end = min(last_piece, piece + 19)
+                lookahead_end = min(last_piece, piece + LOOKAHEAD_PIECES)
                 for ahead_piece in range(piece + 1, lookahead_end + 1):
                     if not handle.have_piece(ahead_piece):
                         handle.set_piece_deadline(
-                            ahead_piece, 1500 + (ahead_piece - piece - 1) * 250
+                            ahead_piece, LOOKAHEAD_DEADLINE_MS + (ahead_piece - piece - 1) * LOOKAHEAD_STEP_MS
                         )
 
             while not handle.have_piece(piece):
@@ -207,7 +212,7 @@ class TorrentManager:
                     return
                 if time.monotonic() > deadline:
                     raise TimeoutError("Torrent is too slow: required piece did not arrive.")
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(PIECE_POLL_SECONDS)
 
             piece_end = min(end + 1, ((file_offset + pos) // piece_len + 1) * piece_len - file_offset)
             amount = min(CHUNK_SIZE, piece_end - pos)
