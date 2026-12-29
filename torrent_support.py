@@ -118,7 +118,6 @@ class TorrentManager:
             priorities = [0] * fs.num_files()
             priorities[index] = 7
             handle.prioritize_files(priorities)
-            handle.set_sequential_download(True)
             job = self.active
             job.update({
                 "file_index": index,
@@ -168,12 +167,12 @@ class TorrentManager:
         file_offset = job["file_offset"]
         first_piece = (file_offset + start) // piece_len
         last_piece = (file_offset + end) // piece_len
-        for piece in range(first_piece, last_piece + 1):
-            handle.set_piece_deadline(piece, 1000)
         deadline = time.monotonic() + PIECE_WAIT_TIMEOUT
         pos = start
         while pos <= end:
             piece = (file_offset + pos) // piece_len
+            if not handle.have_piece(piece):
+                handle.set_piece_deadline(piece, 1000)
             while not handle.have_piece(piece):
                 if time.monotonic() > deadline:
                     raise TimeoutError("Torrent is too slow: required piece did not arrive.")
