@@ -432,9 +432,12 @@ async def torrent_stream(request: web.Request):
     try:
         await torrent_manager.stream(key, start, end, response)
         await response.write_eof()
-    except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+    except (ConnectionResetError, BrokenPipeError):
         log.info("Torrent player disconnected key=%s", key)
-    except Exception as exc:
+    except asyncio.CancelledError:
+        log.info("Torrent stream cancelled key=%s", key)
+        raise
+    except Exception:
         log.exception("TORRENT STREAM ERROR key=%s", key)
     return response
 
