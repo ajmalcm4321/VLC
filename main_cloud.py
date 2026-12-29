@@ -467,7 +467,7 @@ def parse_range(range_header, size):
     if not range_header:
         return 0, size - 1, 200
 
-    m = re.match(r"bytes=(\d*)-(\d*)", range_header.strip())
+    m = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
     if not m:
         raise web.HTTPRequestRangeNotSatisfiable(
             headers={"Content-Range": f"bytes */{size}"}
