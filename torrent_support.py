@@ -98,7 +98,7 @@ class TorrentManager:
                 status = handle.status()
                 if status.has_metadata:
                     break
-                if status.errc:
+                if status.errc.value() != 0:
                     raise RuntimeError(f"Torrent engine: {status.errc.message()} (code {status.errc.value()})")
                 await asyncio.sleep(1)
             else:
