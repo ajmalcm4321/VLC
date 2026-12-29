@@ -839,7 +839,7 @@ async def main():
     application.add_handler(CommandHandler("help", start_cmd))
     application.add_handler(CommandHandler("torrentstatus", torrent_status_cmd))
     application.add_handler(CommandHandler("torrentstop", torrent_stop_cmd))
-    application.add_handler(MessageHandler(filters.Document.ALL, receive_torrent_document))
+    application.add_handler(MessageHandler(filters.Document.ALL, receive_torrent_document), group=-1)
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, receive_torrent_link))
     application.add_handler(
         MessageHandler(
